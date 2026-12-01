@@ -1661,7 +1661,7 @@ func runOpenStream(cmd *cobra.Command, flags *flagSet) error {
 	}
 
 	if useAuthorizer && authCreds != nil && len(channelIDs) == 0 {
-		channelIDs = collectChannelIDsFromAuthorizerStreams(authCreds.Streams)
+		channelIDs = collectChannelIDsFromAuthorizerStreams(authCreds)
 		if len(channelIDs) > 0 {
 			vlogf("using %d channel ID(s) from authorizer streams", len(channelIDs))
 		}

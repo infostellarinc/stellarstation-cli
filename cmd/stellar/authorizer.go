@@ -403,7 +403,7 @@ func fetchAuthorizerCredentials(
 // collectChannelIDsFromAuthorizerStreams derives channel UUIDs from the authorizer streams
 // payload so the CLI can run S3 high-rate readers and stats when -channels was omitted
 // (authorizer resolves channels from the pass execution configuration).
-func collectChannelIDsFromAuthorizerStreams(streams StreamsConfig) []string {
+func collectChannelIDsFromAuthorizerStreams(creds *AuthorizerCredentials) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(id string) {
@@ -415,6 +415,19 @@ func collectChannelIDsFromAuthorizerStreams(streams StreamsConfig) []string {
 		}
 		seen[id] = struct{}{}
 		out = append(out, id)
+	}
+	if creds == nil {
+		return out
+	}
+	streams := creds.Streams
+	// Every downlink channel the authorizer resolved, high-rate ones
+	// included: their telemetry has no MQTT topic, only an S3 prefix, so a
+	// receive-only stream on a high-rate pass found no channel below and
+	// refused to start.
+	for _, ch := range creds.Channels {
+		if ch.Direction == "downlink" {
+			add(ch.ChannelID)
+		}
 	}
 	for _, lr := range streams.LowRate {
 		if strings.Contains(lr.MqttTopic, "/downlink") {

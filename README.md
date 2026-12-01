@@ -583,6 +583,19 @@ excluded high rate framings are not fetched from storage, while low rate
 telemetry arrives over the live connection first and is then discarded, so there
 it saves disk rather than bandwidth.
 
+Each low rate channel is received on an MQTT connection of its own, and command
+acks on another, so the broker's limit per connection (512 KB/s, about 4 Mbit/s)
+applies per channel: a low rate channel may carry up to 3 Mbit/s whatever the
+number of channels in the pass. A channel whose connection cannot be opened
+shares the main connection instead. The pass summary printed with `--stats`
+shows, per channel, how much arrived live over MQTT and how much was read from
+storage.
+
+Storage is read only for what the live connection did not deliver: what the
+station published before the stream opened, and any message missing from a
+channel's sequence (after a reconnect, say), which is looked up in the window
+of time its neighbours arrived in. Each archived message is read at most once.
+
 ### Sending commands
 
 Commanding authority is exclusive: one client at a time may command a given

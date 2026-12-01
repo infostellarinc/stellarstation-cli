@@ -71,7 +71,7 @@ func (h *handleTelemetryMessageHarness) deliver(msgProto *streaming.FromStarPass
 	route := func(res fetchResult) { h.routed = append(h.routed, res) }
 	sendAck := func(string, []byte) {}
 	msg := &stubMQTTMessage{topic: testChannelTopic}
-	handleTelemetryMessage(msgProto, msg, h.cfg, h.stats, route, &h.mu, h.receivedIndices, h.sequentialCounters, sendAck)
+	handleTelemetryMessage(msgProto, msg, h.cfg, h.stats, route, &h.mu, h.receivedIndices, h.sequentialCounters, sendAck, nil)
 }
 
 const testChannelTopic = "env1/pass/pass-1/channel/8b4c46c4-5b83-4429-af38-874c0ae06067/downlink"

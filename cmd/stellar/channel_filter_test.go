@@ -14,7 +14,7 @@ func (h *handleTelemetryMessageHarness) deliverOn(t *testing.T, channelID string
 	sendAck := func(string, []byte) { h.stats.acksSent++ }
 	msg := &stubMQTTMessage{topic: "env1/pass/pass-1/channel/" + channelID + "/downlink"}
 	proto := buildTelemetryProto(t, index, v1.Framing_BITSTREAM, []byte("data"))
-	handleTelemetryMessage(proto, msg, h.cfg, h.stats, route, &h.mu, h.receivedIndices, h.sequentialCounters, sendAck)
+	handleTelemetryMessage(proto, msg, h.cfg, h.stats, route, &h.mu, h.receivedIndices, h.sequentialCounters, sendAck, nil)
 }
 
 // The MQTT subscriptions use per-channel wildcards (collapseChannelWildcards),

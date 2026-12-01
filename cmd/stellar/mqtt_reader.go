@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	streaming "github.com/infostellarinc/stellarstation-cli/gen/pb/stellarstation/satellitestreamer"
+	"github.com/infostellarinc/stellarstation-cli/internal/mqtttopics"
 )
 
 // Message type constants
@@ -1135,7 +1136,15 @@ func trackNonTelemetryTimestamp(
 // received count roughly in half, with the two framings' surviving share
 // determined by an MQTT/S3 timing race that varied unpredictably run to run.
 func telemetryDedupKey(channelID, framing string) string {
-	return strings.TrimSuffix(channelID, "/downlink") + "|" + framing
+	return bareChannelID(channelID) + "|" + framing
+}
+
+// bareChannelID strips the "/downlink" suffix the S3 catch-up path carries on
+// its channel key. An acknowledgement must name the bare channel, as the live
+// MQTT path does: the platform keys a stream's per-channel statistics on it,
+// and a suffixed id split one channel's acks across two entries.
+func bareChannelID(channelID string) string {
+	return strings.TrimSuffix(channelID, "/downlink")
 }
 
 // isConfiguredChannel reports whether channelID (bare or with a "/downlink"
@@ -1160,6 +1169,7 @@ func handleTelemetryMessage(
 	receivedIndices map[string]map[int]bool,
 	sequentialCounters map[string]*int,
 	sendAck func(string, []byte),
+	ledger *catchUpLedger,
 ) {
 	if !cfg.EnableDownlink {
 		return
@@ -1251,6 +1261,7 @@ func handleTelemetryMessage(
 
 	// Framing already extracted above for filtering
 	metadata := extractMessageMetadata(msgProto, msg)
+	ledger.noteReceived(channelKey, index, time.Now(), isEndMessage(metadata))
 
 	// Debug logging
 	if cfg.EnableDebug {
@@ -1287,6 +1298,7 @@ func newMQTTMessageHandler(
 	stats *statsTracker,
 	receivedNonTelemetryTimestamps map[string]map[string]bool, // msgType -> timestamp -> bool
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) mqtt.MessageHandler {
 	return func(client mqtt.Client, msg mqtt.Message) {
 		if routeCommandReply(stats, msg.Topic(), msg.Payload()) {
@@ -1351,6 +1363,7 @@ func newMQTTMessageHandler(
 			receivedIndices,
 			sequentialCounters,
 			sendAckWithClient,
+			ledger,
 		)
 	}
 }
@@ -1665,10 +1678,17 @@ func runMQTTReaderWithClient(
 	// (LIFO: runs before Disconnect) so the final ack of the pass is confirmed by
 	// the broker rather than cut off when the client disconnects.
 	msgAckSender := newAckSender(cfg, stats)
+	// Defers run last to first: the ack sender flushes, so the pass's final
+	// acks are confirmed by the broker, then every connection this reader
+	// opened closes: the shared one (unless the caller owns it) and the
+	// per-channel low-rate ones (lowrate_connections.go), which carry their
+	// channels' acks.
+	var channelClients []mqtt.Client
+	defer func() { disconnectClients(channelClients) }()
 	if client != nil && sharedClient == nil {
 		defer client.Disconnect(mqttDisconnectQuiesce)
-		defer msgAckSender.Flush()
 	}
+	defer msgAckSender.Flush()
 
 	// Command acks get their own connection (see connectCommandAckClient); the
 	// telemetry connection keeps everything else.
@@ -1680,6 +1700,14 @@ func runMQTTReaderWithClient(
 			ackClient = dedicated
 			defer dedicated.Disconnect(mqttDisconnectQuiesce)
 		}
+	}
+	// Low-rate telemetry gets a connection per channel (see
+	// lowrate_connections.go); the shared connection keeps monitoring,
+	// configuration state and events.
+	var perChannel []lowRateChannel
+	if client != nil && cfg.AuthorizerCreds != nil {
+		perChannel = lowRateChannels(cfg.AuthorizerCreds.Streams)
+		connCfg.topics = withoutLowRateTelemetry(connCfg.topics, perChannel)
 	}
 
 	// mqttResultsChBuf sizes each CHANNEL's own inbound queue (see
@@ -1728,6 +1756,8 @@ func runMQTTReaderWithClient(
 		router.Route(key, res)
 	}
 
+	// What arrived when, for the S3 catch-up to find the holes (s3_catchup.go).
+	ledger := newCatchUpLedger()
 	messageHandler := newMQTTMessageHandler(
 		route,
 		&mu,
@@ -1737,13 +1767,23 @@ func runMQTTReaderWithClient(
 		stats,
 		receivedNonTelemetryTimestamps,
 		msgAckSender,
+		ledger,
 	)
 
 	hasMQTTFeatures := cfg.EnableDownlink || cfg.EnableMonitoring || cfg.EnableConfigState ||
 		cfg.EnableEvent
 
 	subscribeCommandAcks(ackClient, ackTopics, cfg.MQTTQoS, messageHandler)
-	if err := subscribeOrFallback(client, connCfg, cfg, hasMQTTFeatures, s3c, messageHandler); err != nil {
+	var fallback []lowRateChannel
+	channelClients, fallback = connectLowRateChannelClients(ctx, cfg, connCfg, perChannel, cfg.MQTTQoS, messageHandler)
+	connCfg.topics = append(connCfg.topics, fallbackTopics(fallback)...)
+	// Opening the channel connections takes a moment; what the station
+	// published meanwhile is before the connection as far as the S3 catch-up
+	// below is concerned, so it is recovered rather than counted as missed.
+	connectionTime = time.Now()
+	if len(connCfg.topics) == 0 && len(channelClients) > 0 {
+		vlogf("Every subscription is on a per-channel connection; the shared connection carries only acks")
+	} else if err := subscribeOrFallback(client, connCfg, cfg, hasMQTTFeatures, s3c, messageHandler); err != nil {
 		return err
 	}
 
@@ -1784,6 +1824,7 @@ func runMQTTReaderWithClient(
 				stats,
 				client,
 				ackSender,
+				ledger,
 			)
 		}()
 	} else if cfg.EnableDebug {
@@ -2219,6 +2260,7 @@ func runS3FallbackScanner(
 	stats *statsTracker,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	vlogf("S3 fallback scanner started (scanning every %v)", cfg.S3PollInterval)
 	ticker := time.NewTicker(cfg.S3PollInterval)
@@ -2246,6 +2288,7 @@ func runS3FallbackScanner(
 		stats,
 		client,
 		ackSender,
+		ledger,
 	)
 
 	for {
@@ -2271,6 +2314,7 @@ func runS3FallbackScanner(
 				stats,
 				client,
 				ackSender,
+				ledger,
 			)
 		}
 	}
@@ -2316,6 +2360,7 @@ func spawnLowRateTelemetryScans(
 	wg *sync.WaitGroup,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	if useAuthorizerPaths && len(cfg.AuthorizerCreds.Streams.LowRate) > 0 {
 		for _, target := range lowRateTelemetryScanTargets(cfg.AuthorizerCreds.Streams.LowRate) {
@@ -2331,7 +2376,7 @@ func spawnLowRateTelemetryScans(
 				if err := scanS3TelemetryMessages(
 					ctx, s3c, cfg.Bucket, prefix, chID,
 					connectionTime, route, mu, receivedIndices, sequentialCounters, stats,
-					cfg, client, ackSender,
+					cfg, client, ackSender, ledger,
 				); err != nil && !errors.Is(err, context.Canceled) {
 					if isTransientS3AuthError(err) {
 						vlogf("Transient credential error scanning telemetry for channel %s (retrying): %v", chID, err)
@@ -2344,9 +2389,8 @@ func spawnLowRateTelemetryScans(
 		return
 	}
 	// Construct paths manually (shouldn't happen when using authorizer)
-	basePrefix := buildBasePrefix(cfg.Environment, cfg.PassID)
 	for _, channelID := range cfg.ChannelIDs {
-		channelPrefix := basePrefix + fmt.Sprintf("low_rate/channel/%s/", channelID)
+		channelPrefix := fallbackTelemetryPrefix(cfg.Environment, cfg.PassID, channelID)
 		if cfg.EnableDebug {
 			log.Printf(
 				"S3 fallback (low-rate, fallback paths): bucket=%s prefix=%s channel=%s",
@@ -2357,9 +2401,9 @@ func spawnLowRateTelemetryScans(
 		go func(chID string) {
 			defer wg.Done()
 			if err := scanS3TelemetryMessages(
-				ctx, s3c, cfg.Bucket, channelPrefix, chID,
+				ctx, s3c, cfg.Bucket, channelPrefix, chID+"/downlink",
 				connectionTime, route, mu, receivedIndices, sequentialCounters, stats,
-				cfg, client, ackSender,
+				cfg, client, ackSender, ledger,
 			); err != nil && !errors.Is(err, context.Canceled) {
 				if isTransientS3AuthError(err) {
 					vlogf("Transient credential error scanning telemetry for channel %s (retrying): %v", chID, err)
@@ -2386,6 +2430,7 @@ func spawnNonTelemetryScans(
 	wg *sync.WaitGroup,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	msgTypes := []struct {
 		name    string
@@ -2405,7 +2450,7 @@ func spawnNonTelemetryScans(
 		if useAuthorizerPaths && msgTypeInfo.stream != nil {
 			msgPrefix = msgTypeInfo.stream.S3Prefix
 		} else {
-			msgPrefix = buildBasePrefix(cfg.Environment, cfg.PassID) + msgType + "/"
+			msgPrefix = fallbackArchivePrefix(cfg.Environment, cfg.PassID, msgType)
 		}
 		if cfg.EnableDebug {
 			vlogf("S3 fallback (%s): bucket=%s prefix=%s", msgType, cfg.Bucket, msgPrefix)
@@ -2416,7 +2461,7 @@ func spawnNonTelemetryScans(
 			if err := scanS3NonTelemetryMessages(
 				ctx, s3c, cfg.Bucket, msgPrefix, msgType,
 				connectionTime, cfg, mu, receivedNonTelemetryTimestamps, stats,
-				client, ackSender,
+				client, ackSender, ledger,
 			); err != nil && !errors.Is(err, context.Canceled) {
 				streamErrf(err, "Could not scan %s messages: %v", msgType, err)
 			}
@@ -2439,6 +2484,7 @@ func scanS3ForMissingMessages(
 	stats *statsTracker,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	var wg sync.WaitGroup
 	useAuthorizerPaths := cfg.AuthorizerCreds != nil
@@ -2447,7 +2493,7 @@ func scanS3ForMissingMessages(
 		spawnLowRateTelemetryScans(
 			ctx, s3c, cfg, connectionTime, route, mu,
 			receivedIndices, sequentialCounters, stats, useAuthorizerPaths, &wg,
-			client, ackSender,
+			client, ackSender, ledger,
 		)
 	}
 
@@ -2461,18 +2507,33 @@ func scanS3ForMissingMessages(
 		ctx, s3c, cfg, connectionTime, mu,
 		receivedNonTelemetryTimestamps, stats, useAuthorizerPaths,
 		monitoringStream, configStream, eventStream, &wg,
-		client, ackSender,
+		client, ackSender, ledger,
 	)
 
 	wg.Wait()
 }
 
-// buildBasePrefix constructs the base S3 prefix when authorizer is not available
-func buildBasePrefix(environment, passID string) string {
-	if environment != "" {
-		return fmt.Sprintf("%s/%s/", environment, passID)
+// fallbackTelemetryPrefix is the archive directory of a channel's low-rate
+// telemetry when the authorizer gave none: the broker archives a message
+// under its topic, so the directory follows the topic grammar.
+func fallbackTelemetryPrefix(environment, passID, channelID string) string {
+	return mqtttopics.TopicPrefix(environment, passID) + "/channel/" + channelID + "/downlink/"
+}
+
+// fallbackArchivePrefix is the archive directory of the pass-level
+// monitoring, configuration state or event messages when the authorizer
+// gave none. Configuration state lives under "config_state", not the
+// message type's name.
+func fallbackArchivePrefix(environment, passID, msgType string) string {
+	switch msgType {
+	case msgTypeMonitoring:
+		return mqtttopics.MonitoringTopic(environment, passID) + "/"
+	case msgTypeConfig:
+		return mqtttopics.ConfigStateTopic(environment, passID) + "/"
+	case msgTypeEvent:
+		return mqtttopics.EventTopic(environment, passID) + "/"
 	}
-	return fmt.Sprintf("%s/", passID)
+	return mqtttopics.TopicPrefix(environment, passID) + "/" + msgType + "/"
 }
 
 // extractChannelIDFromLowRateStream extracts channel ID from a low-rate stream config
@@ -2542,13 +2603,13 @@ func processS3TelemetryObject(
 	bucket string,
 	obj *s3types.Object,
 	channelID string,
-	connectionTime time.Time,
 	route func(fetchResult),
 	mu *sync.Mutex,
 	receivedIndices map[string]map[int]bool,
 	cfg Config,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	if strings.Contains(*obj.Key, "/ack") {
 		return
@@ -2562,25 +2623,23 @@ func processS3TelemetryObject(
 		return
 	}
 
-	timestamp, err := extractTimestampFromS3Key(*obj.Key)
-	if err != nil {
-		log.Printf("Warning: could not parse timestamp from key %s: %v", *obj.Key, err)
-		return
-	}
-
-	msgTime := time.Unix(0, timestamp)
-	if !msgTime.Before(connectionTime) {
+	// Each archived object is read at most once; the caller has chosen it
+	// as one that may fill a hole (see s3_catchup.go). One that could not be
+	// read is left for the next poll.
+	if !ledger.markProcessed(*obj.Key) {
 		return
 	}
 
 	raw, err := downloadAndDecodeS3Object(ctx, s3c, bucket, obj.Key)
 	if err != nil {
+		ledger.forgetProcessed(*obj.Key)
 		streamErrf(err, "Could not download %s: %v", *obj.Key, err)
 		return
 	}
 
 	msgProto := &streaming.FromStarPassMessage{}
 	if err := proto.Unmarshal(raw, msgProto); err != nil {
+		ledger.forgetProcessed(*obj.Key)
 		streamErrf(err, "Could not read %s: %v", *obj.Key, err)
 		return
 	}
@@ -2614,6 +2673,12 @@ func processS3TelemetryObject(
 
 	payload := extractMessagePayload(msgProto)
 	metadata := extractMessageMetadata(msgProto, nil)
+	// Noted at the broker's time, which is what bounds the holes around it.
+	archivedAt, err := archiveKeyTime(*obj.Key)
+	if err != nil {
+		archivedAt = time.Now()
+	}
+	ledger.noteReceived(channelKey, index, archivedAt, isEndMessage(metadata))
 
 	// The station's own send time, kept only for the chunk's sidecar file (see
 	// fetchResult.SendTimestamp), and zero when the station did not stamp one.
@@ -2635,7 +2700,7 @@ func processS3TelemetryObject(
 			// not the original capture time.
 			ackPayload, err := buildTelemetryAck(
 				cfg,
-				channelID,
+				bareChannelID(channelID),
 				framingType,
 				index,
 				len(payload),
@@ -2663,7 +2728,10 @@ func processS3TelemetryObject(
 	})
 }
 
-// scanS3TelemetryMessages scans S3 for missing telemetry messages for a specific channel.
+// scanS3TelemetryMessages reads from the archive of one channel what the
+// live path has not delivered: on its first call everything archived before
+// the connection, listed once in full; after that only the windows around
+// the holes in each framing's sequence (see catchUpLedger.gapWindows).
 func scanS3TelemetryMessages(
 	ctx context.Context,
 	s3c *s3.Client,
@@ -2678,36 +2746,32 @@ func scanS3TelemetryMessages(
 	cfg Config,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) error {
-	paginator := s3.NewListObjectsV2Paginator(s3c, &s3.ListObjectsV2Input{
-		Bucket: aws.String(bucket),
-		Prefix: aws.String(prefix),
-	})
-
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return fmt.Errorf("list objects: %w", err)
+	process := func(obj *s3types.Object) {
+		processS3TelemetryObject(ctx, s3c, bucket, obj, channelID, route, mu, receivedIndices, cfg, client, ackSender, ledger)
+	}
+	if !ledger.isBackfilled(prefix) {
+		if err := listArchiveBefore(ctx, s3c, bucket, prefix, connectionTime, process); err != nil {
+			return err
 		}
-
-		for _, obj := range page.Contents {
-			processS3TelemetryObject(
-				ctx,
-				s3c,
-				bucket,
-				&obj,
-				channelID,
-				connectionTime,
-				route,
-				mu,
-				receivedIndices,
-				cfg,
-				client,
-				ackSender,
-			)
+		ledger.markBackfilled(prefix)
+	}
+	now := time.Now()
+	for _, key := range ledger.sequencesOf(strings.TrimSuffix(channelID, "/downlink")) {
+		if !ledger.dueForScan(key, now) {
+			continue
+		}
+		for _, window := range ledger.gapWindows(key, now) {
+			if cfg.EnableDebug {
+				vlogf("S3 catch-up: reading %s from %s to %s", framingDir(prefix, key),
+					window.from.Format(time.RFC3339), window.to.Format(time.RFC3339))
+			}
+			if err := listArchiveWindow(ctx, s3c, bucket, framingDir(prefix, key), window, process); err != nil {
+				return err
+			}
 		}
 	}
-
 	return nil
 }
 
@@ -2818,37 +2882,38 @@ func processS3NonTelemetryObject(
 	bucket string,
 	obj *s3types.Object,
 	msgType string,
-	connectionTime time.Time,
 	cfg Config,
 	mu *sync.Mutex,
 	receivedNonTelemetryTimestamps map[string]map[string]bool,
 	stats *statsTracker,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) {
 	if strings.Contains(*obj.Key, "/ack") {
 		return
 	}
-
 	filenameTimestampNanos, err := extractTimestampFromNonTelemetryKey(*obj.Key)
 	if err != nil {
 		log.Printf("Warning: could not parse timestamp from key %s: %v", *obj.Key, err)
 		return
 	}
-
-	msgTime := time.Unix(0, filenameTimestampNanos)
-	if !msgTime.Before(connectionTime) {
+	// Each archived object is read at most once; one that could not be read
+	// is left for the next poll.
+	if !ledger.markProcessed(*obj.Key) {
 		return
 	}
 
 	raw, err := downloadAndDecodeS3Object(ctx, s3c, bucket, obj.Key)
 	if err != nil {
+		ledger.forgetProcessed(*obj.Key)
 		streamErrf(err, "Could not download %s: %v", *obj.Key, err)
 		return
 	}
 
 	msgProto := &streaming.FromStarPassMessage{}
 	if err := proto.Unmarshal(raw, msgProto); err != nil {
+		ledger.forgetProcessed(*obj.Key)
 		streamErrf(err, "Could not read %s: %v", *obj.Key, err)
 		return
 	}
@@ -2920,41 +2985,29 @@ func scanS3NonTelemetryMessages(
 	stats *statsTracker,
 	client mqtt.Client,
 	ackSender *ackSender,
+	ledger *catchUpLedger,
 ) error {
+	// Only what was archived before the connection is read (the live path
+	// carries the rest, and these messages have no sequence to find holes
+	// in), so once late archivals of that have landed there is nothing more
+	// to list.
+	if ledger.isBackfilled(prefix) {
+		return nil
+	}
 	mu.Lock()
 	if receivedNonTelemetryTimestamps[msgType] == nil {
 		receivedNonTelemetryTimestamps[msgType] = make(map[string]bool)
 	}
 	mu.Unlock()
 
-	paginator := s3.NewListObjectsV2Paginator(s3c, &s3.ListObjectsV2Input{
-		Bucket: aws.String(bucket),
-		Prefix: aws.String(prefix),
+	err := listArchiveBefore(ctx, s3c, bucket, prefix, connectionTime, func(obj *s3types.Object) {
+		processS3NonTelemetryObject(ctx, s3c, bucket, obj, msgType, cfg, mu, receivedNonTelemetryTimestamps, stats, client, ackSender, ledger)
 	})
-
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return fmt.Errorf("list objects: %w", err)
-		}
-
-		for _, obj := range page.Contents {
-			processS3NonTelemetryObject(
-				ctx,
-				s3c,
-				bucket,
-				&obj,
-				msgType,
-				connectionTime,
-				cfg,
-				mu,
-				receivedNonTelemetryTimestamps,
-				stats,
-				client,
-				ackSender,
-			)
-		}
+	if err != nil {
+		return err
 	}
-
+	if time.Since(connectionTime) >= s3CatchUpLateArchive {
+		ledger.markBackfilled(prefix)
+	}
 	return nil
 }
