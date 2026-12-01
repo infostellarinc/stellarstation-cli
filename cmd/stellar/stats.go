@@ -1232,6 +1232,18 @@ func (s *statsTracker) logPassSummary() {
 		humanReadableBytes(s.totalBytesReceived),
 	)
 	log.Printf("  Total chunks          : %d\n", s.totalMessagesReceived)
+	// Per channel, how much arrived live over MQTT and how much was read
+	// from S3 (high-rate always; low-rate only when caught up after a gap).
+	for _, r := range s.channelBreakdown() {
+		if r.files == 0 {
+			continue
+		}
+		rateClass := r.rateClass
+		if rateClass == "" {
+			rateClass = "unknown rate"
+		}
+		log.Printf("  Channel %s (%s): %s\n", r.channelID, rateClass, r.formatSourceSplit())
+	}
 	log.Printf("  Average rate (bits/s)  : %sbps\n", humanReadableCountSI(int64(avgRate)))
 	log.Printf("  Average delay          : %s\n", humanReadableNanoSeconds(avgDelay))
 	log.Printf("\n")
