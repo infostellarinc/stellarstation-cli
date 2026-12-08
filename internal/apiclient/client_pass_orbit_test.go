@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -101,5 +102,32 @@ func TestPassRequestsReportAPIErrors(t *testing.T) {
 	}
 	if _, err := client.ListSatellites(t.Context()); err == nil {
 		t.Error("want an error from ListSatellites")
+	}
+}
+
+// The pass view lists each channel once, with its direction and its radio
+// settings beside it.
+func TestGetPassChannels(t *testing.T) {
+	server, seen := recordingServer(t, json.RawMessage(`{"channels": [
+		{"id": "dl-1", "name": "X-band", "direction": "downlink", "rateClass": "high_rate",
+		 "transport": "s3", "framing": "BITSTREAM", "bitrate": 251658240},
+		{"id": "ul-1", "direction": "uplink", "rateClass": "low_rate", "transport": "mqtt", "bitrate": 9600}
+	]}`))
+
+	channels, err := New(server.URL, staticToken()).GetPassChannels(t.Context(), "p-1")
+
+	if err != nil {
+		t.Fatalf("GetPassChannels: %v", err)
+	}
+	if seen.URL.Path != "/v1/passes/p-1/view" {
+		t.Errorf("path = %q", seen.URL.Path)
+	}
+	downlinkRate, uplinkRate := 251658240.0, 9600.0
+	want := []PassChannel{
+		{ID: "dl-1", Name: "X-band", Direction: "downlink", Framing: "BITSTREAM", Bitrate: &downlinkRate},
+		{ID: "ul-1", Direction: "uplink", Bitrate: &uplinkRate},
+	}
+	if !reflect.DeepEqual(channels, want) {
+		t.Errorf("channels = %+v, want %+v", channels, want)
 	}
 }

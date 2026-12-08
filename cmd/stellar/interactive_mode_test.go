@@ -476,15 +476,15 @@ func TestQuoteArgs(t *testing.T) {
 	assert.Equal(t, "--dest 'pass data'", strings.Join(quoteArgs([]string{"--dest", "pass data"}), " "))
 }
 
-func radioConfig(framing string, bps float64) *apiclient.RadioConfig {
-	return &apiclient.RadioConfig{Framing: framing, Bitrate: &bps}
+func passChannel(id, direction, framing string, bps float64) apiclient.PassChannel {
+	return apiclient.PassChannel{ID: id, Direction: direction, Framing: framing, Bitrate: &bps}
 }
 
 func threeChannels() []apiclient.PassChannel {
 	return []apiclient.PassChannel{
-		{ID: "11111111-up", Uplink: radioConfig("", 9600)},
-		{ID: "22222222-lr", Downlink: radioConfig("BITSTREAM", 19660800)},
-		{ID: "33333333-hr", Downlink: radioConfig("BITSTREAM", 251658240)},
+		passChannel("11111111-up", "uplink", "", 9600),
+		passChannel("22222222-lr", "downlink", "BITSTREAM", 19660800),
+		passChannel("33333333-hr", "downlink", "BITSTREAM", 251658240),
 	}
 }
 

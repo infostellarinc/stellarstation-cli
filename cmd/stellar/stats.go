@@ -113,6 +113,11 @@ type statsTracker struct {
 	// Track sent commands waiting for acks
 	sentCommands []*sentCommand
 	mu           sync.Mutex
+	// observeCommands keeps the replies to other streams' commands as
+	// observedCommands; writeReply, when set, files every ack and status.
+	observeCommands  bool
+	observedCommands []*sentCommand
+	writeReply       func(msgType string, msg proto.Message)
 
 	lastLogTime time.Time
 
@@ -192,6 +197,8 @@ type sentCommand struct {
 	index     uint32
 	messageID string
 	streamID  string
+	// observed marks another stream's command, known only from its replies.
+	observed  bool
 	timestamp int64
 	acked     bool
 	rejected  bool
@@ -814,6 +821,7 @@ func (s *statsTracker) AddAckReceived(topic string, payload []byte) {
 		s.AddError(fmt.Errorf("undecodable acknowledgement on %s: %w", topic, err))
 		return
 	}
+	s.fileReply("command_ack", &ack)
 	rejected := ack.GetStatus() == streaming.Ack_NACK
 	index := ack.GetIndex()
 
@@ -839,22 +847,25 @@ func (s *statsTracker) AddAckReceived(topic string, payload []byte) {
 	}
 	// Other clients commanding the same channel share the ack topic; only
 	// replies to this client's commands count.
-	cmd := s.findSentCommand(baseTopic, ack.GetAckedMessageId(), ack.GetStreamId(), index)
+	cmd := s.commandFor(baseTopic, ack.GetAckedMessageId(), ack.GetStreamId(), index)
 	if cmd == nil || !cmd.firstSighting(payload) {
 		return
 	}
 	// The station keeps no record of a command it could not hold, so the
 	// operator may send it again unchanged, under the same index.
-	if rejected && ack.GetReasonCode() == commandseq.ReasonHoldBufferFull {
+	if rejected && ack.GetReasonCode() == commandseq.ReasonHoldBufferFull && !cmd.observed {
 		vlogf("[Uplink] the ground station is holding too many commands on %s; command #%d was not recorded "+
 			"there and can be sent again unchanged", baseTopic, index)
 	}
-	if rejected {
+	// The counts are this client's own; an observed stream's are not summed.
+	switch {
+	case cmd.observed:
+	case rejected:
 		s.nacksReceived++
 		if ack.GetReasonCode() == commandseq.ReasonArrivedLate {
 			s.lateNacks++
 		}
-	} else {
+	default:
 		s.acksReceived++
 	}
 	// The station kept no record of a command it could not hold, so an ACK
@@ -885,13 +896,13 @@ func (s *statsTracker) AddAckReceived(topic string, payload []byte) {
 	// observer can measure the client-side round trip of each command.
 	vlogf("[Acks] command #%d %s on %s%s", index, outcome, baseTopic, reason)
 	// And one line the operator always sees.
-	uiInfof("[Ack] %s #%d %s by the ground station%s", commandKindOfTopic(baseTopic), index, outcome, reason)
+	uiInfof("[Ack] %s%s #%d %s by the ground station%s", cmd.whose(), commandKindOfTopic(baseTopic), index, outcome, reason)
 }
 
-// findSentCommand returns the command a reply on baseTopic answers: by
-// message ID when the reply carries one, else by index. Callers hold s.mu.
-func (s *statsTracker) findSentCommand(baseTopic, messageID, streamID string, index uint64) *sentCommand {
-	for _, cmd := range s.sentCommands {
+// findCommand returns the command among cmds a reply on baseTopic answers:
+// by message ID when the reply carries one, else by index. Callers hold s.mu.
+func findCommand(cmds []*sentCommand, baseTopic, messageID, streamID string, index uint64) *sentCommand {
+	for _, cmd := range cmds {
 		// Other clients' commands share the topic; their replies are not ours.
 		if cmd.topic != baseTopic || (streamID != "" && streamID != cmd.streamID) {
 			continue

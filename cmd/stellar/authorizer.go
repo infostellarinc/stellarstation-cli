@@ -143,6 +143,9 @@ type StreamsConfig struct {
 	Event         *StreamConfig   `json:"event,omitempty"`
 	Uplink        []CommandConfig `json:"uplink,omitempty"`        // Publish topic + ack subscribe (one per channel)
 	ConfigRequest []CommandConfig `json:"configRequest,omitempty"` // Publish topic + ack subscribe (one per channel)
+	// CommandAcks lists the station's reply topics of every uplink channel of
+	// the pass, for a stream observing commanding (see --receive-all-command-acks).
+	CommandAcks []CommandReplyConfig `json:"commandAcks,omitempty"`
 }
 
 // StreamConfig contains S3 path and MQTT topic for a data stream
@@ -158,6 +161,17 @@ type CommandConfig struct {
 	S3AckPrefix    string `json:"s3AckPrefix"`    // S3 prefix for ack backups
 	StatusTopic    string `json:"statusTopic"`    // MQTT topic to subscribe for delivery statuses
 	S3StatusPrefix string `json:"s3StatusPrefix"` // S3 prefix for status backups
+}
+
+// CommandReplyConfig carries the station's reply topics for one kind of
+// command on one channel.
+type CommandReplyConfig struct {
+	ChannelID      string `json:"channelId"`
+	Kind           string `json:"kind"` // "uplink" | "config_request"
+	AckTopic       string `json:"ackTopic"`
+	S3AckPrefix    string `json:"s3AckPrefix"`
+	StatusTopic    string `json:"statusTopic"`
+	S3StatusPrefix string `json:"s3StatusPrefix"`
 }
 
 // AuthorizerRequest contains the parameters sent to the authorizer API
@@ -188,6 +202,7 @@ type AuthorizerRequest struct {
 	EnableEvent          bool `json:"enableEvent,omitempty"`
 	EnableUplink         bool `json:"enableUplink,omitempty"`
 	EnableConfigRequests bool `json:"enableConfigRequests,omitempty"`
+	EnableCommandAcks    bool `json:"enableCommandAcks,omitempty"`
 
 	// OverrideCommandingLock asks the authorizer to allow this uplink stream even
 	// if another client already holds commanding authority on a requested channel

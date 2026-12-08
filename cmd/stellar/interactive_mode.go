@@ -689,24 +689,14 @@ func quoteArgs(args []string) []string {
 // channelLabel describes a channel for the checklist: its short ID, direction
 // and radio settings.
 func channelLabel(c apiclient.PassChannel) string {
-	var parts []string
-	describe := func(direction string, r *apiclient.RadioConfig) {
-		desc := []string{direction}
-		if r.Framing != "" {
-			desc = append(desc, r.Framing)
-		}
-		if r.Bitrate != nil && *r.Bitrate > 0 {
-			desc = append(desc, humanBitrate(*r.Bitrate))
-		}
-		parts = append(parts, strings.Join(desc, " "))
+	desc := []string{c.Direction}
+	if c.Framing != "" {
+		desc = append(desc, c.Framing)
 	}
-	if c.Downlink != nil {
-		describe("downlink", c.Downlink)
+	if c.Bitrate != nil && *c.Bitrate > 0 {
+		desc = append(desc, humanBitrate(*c.Bitrate))
 	}
-	if c.Uplink != nil {
-		describe("uplink", c.Uplink)
-	}
-	return fmt.Sprintf("%s  %s", shortID(c.ID), strings.Join(parts, " + "))
+	return fmt.Sprintf("%s  %s", shortID(c.ID), strings.Join(desc, " "))
 }
 
 func humanBitrate(bps float64) string {
@@ -756,8 +746,8 @@ func (g *interactiveMode) chooseChannels(
 				continue
 			}
 			ids = append(ids, channels[i].ID)
-			uplink = uplink || channels[i].Uplink != nil
-			downlink = downlink || channels[i].Downlink != nil
+			uplink = uplink || channels[i].IsUplink()
+			downlink = downlink || !channels[i].IsUplink()
 		}
 		var problem string
 		switch {

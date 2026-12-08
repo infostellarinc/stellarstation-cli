@@ -64,13 +64,14 @@ type Config struct {
 	Environment string
 
 	// Feature flags
-	EnableDownlink       bool // Enable downlink telemetry streaming (S3 direct + MQTT with S3 fallback)
-	EnableMonitoring     bool // Enable receiving monitoring messages
-	EnableConfigState    bool // Enable receiving config messages
-	EnableEvent          bool // Enable receiving event messages
-	EnableConfigRequests bool // Enable sending config_request messages
-	EnableUplink         bool // Enable sending uplink messages
-	EnableDiagnostics    bool // Enable diagnostics file generation
+	EnableDownlink        bool // Enable downlink telemetry streaming (S3 direct + MQTT with S3 fallback)
+	EnableMonitoring      bool // Enable receiving monitoring messages
+	EnableConfigState     bool // Enable receiving config messages
+	EnableEvent           bool // Enable receiving event messages
+	EnableConfigRequests  bool // Enable sending config_request messages
+	EnableUplink          bool // Enable sending uplink messages
+	ReceiveAllCommandAcks bool // Receive other streams' command acks and delivery statuses too
+	EnableDiagnostics     bool // Enable diagnostics file generation
 
 	// Output options
 	EnableStdoutOutput bool     // Write telemetry data to stdout (for piping into downstream tooling)

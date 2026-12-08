@@ -65,8 +65,9 @@ func (s *statsTracker) AddStatusBatch(topic string, payload []byte) {
 	// A replayed batch changes nothing: a status only moves a command forward.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.fileReply("command_status", &batch)
 	for _, st := range batch.GetStatuses() {
-		cmd := s.findSentCommand(baseTopic, st.GetAckedMessageId(), st.GetStreamId(), st.GetIndex())
+		cmd := s.commandFor(baseTopic, st.GetAckedMessageId(), st.GetStreamId(), st.GetIndex())
 		if cmd == nil {
 			continue
 		}
@@ -77,7 +78,11 @@ func (s *statsTracker) AddStatusBatch(topic string, payload []byte) {
 		}
 	}
 	for _, r := range batch.GetSkipped() {
-		if line := s.applySkipped(baseTopic, r); line != "" {
+		line := s.applySkipped(baseTopic, r)
+		if line == "" {
+			line = s.observedSkippedLine(baseTopic, r)
+		}
+		if line != "" {
 			uiInfof("[Status] %s", line)
 		}
 	}
@@ -172,8 +177,10 @@ func skippedLine(noun string, first, last uint64) string {
 }
 
 // noun names the command kind in operator-facing text.
-func (c *sentCommand) noun() string {
-	if c.cmdType == cmdTypeConfigRequest {
+func (c *sentCommand) noun() string { return commandNoun(c.cmdType) }
+
+func commandNoun(cmdType string) string {
+	if cmdType == cmdTypeConfigRequest {
 		return "configuration request"
 	}
 	return "command"
@@ -183,7 +190,7 @@ func (c *sentCommand) noun() string {
 // is nothing to report yet.
 func (c *sentCommand) deliveryLine() string {
 	d := c.delivery
-	subject := fmt.Sprintf("%s #%d", c.noun(), c.index)
+	subject := fmt.Sprintf("%s%s #%d", c.whose(), c.noun(), c.index)
 	if d.skipped {
 		return skippedLine(c.noun(), uint64(c.index), uint64(c.index))
 	}
