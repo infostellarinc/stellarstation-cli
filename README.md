@@ -611,6 +611,7 @@ separately, so different clients can hold each.
 | `--wait-timeout <duration>` | `30s` | How long a one-shot send waits; past it the outcome is reported as unknown (exit code 3) |
 | `--interactive` | off | Keep the stream open and type commands as the pass runs |
 | `--override-commanding-lock` | off | Take commanding authority from the client that currently holds it |
+| `--receive-all-command-acks` | off | Also receive the acknowledgements and delivery statuses of commands sent by other streams of the pass |
 
 `--interactive` is the option to use for live operations. It keeps receiving
 telemetry while you enter commands, so you can react to what the satellite sends
@@ -624,6 +625,17 @@ If commanding is refused because another session holds authority, either stop
 that session or add `--override-commanding-lock`. Overriding takes authority
 immediately and the previous holder stops being able to command, so confirm
 nobody else is operating the pass before using it.
+
+`--receive-all-command-acks` follows the commands of every session on the pass, not
+only this one's. Each acknowledgement and delivery status of another session's
+command is reported with that session's stream ID, for example
+`[Ack] stream 0f9d8c7b's satellite command #3 acknowledged by the ground station`,
+and every acknowledgement and status batch received is saved as JSON under
+`<dest>/pass/<pass-id>/command_ack/` and `command_status/`. It needs no
+commanding authority, so it combines with `--disable-uplink
+--disable-config-requests` for a session that only watches an operator's
+commands. Replies sent before the session connected are not replayed; the pass
+view in the console lists every command of the pass.
 
 ### Where received data goes
 

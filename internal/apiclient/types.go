@@ -336,14 +336,18 @@ type RadioConfig struct {
 	Polarization      string   `json:"polarization,omitempty"`
 }
 
-// PassChannel is one channel of a pass: an uplink, a downlink, or both, with
-// each direction's radio settings.
+// PassChannel is one channel of a pass, as the pass view lists it: its
+// direction ("uplink" or "downlink") and radio settings.
 type PassChannel struct {
-	ID       string       `json:"id"`
-	Name     string       `json:"name,omitempty"`
-	Uplink   *RadioConfig `json:"uplink,omitempty"`
-	Downlink *RadioConfig `json:"downlink,omitempty"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name,omitempty"`
+	Direction string   `json:"direction"`
+	Framing   string   `json:"framing,omitempty"`
+	Bitrate   *float64 `json:"bitrate,omitempty"`
 }
+
+// IsUplink reports whether the channel carries commands to the satellite.
+func (c PassChannel) IsUplink() bool { return c.Direction == "uplink" }
 
 // ExecutionConfig is a schedulable configuration for a satellite+ground-station
 // pair. Uplink/Downlink carry the per-direction channel (radio) configuration

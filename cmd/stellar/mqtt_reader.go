@@ -22,7 +22,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -128,11 +127,19 @@ func commandReplyTopics(streams StreamsConfig) []string {
 	var topics []string
 	for _, cmds := range [][]CommandConfig{streams.Uplink, streams.ConfigRequest} {
 		for _, c := range cmds {
-			for _, t := range []string{c.AckTopic, c.StatusTopic} {
-				if t != "" {
-					topics = append(topics, t)
-				}
-			}
+			topics = appendNonEmpty(topics, c.AckTopic, c.StatusTopic)
+		}
+	}
+	for _, c := range streams.CommandAcks {
+		topics = appendNonEmpty(topics, c.AckTopic, c.StatusTopic)
+	}
+	return topics
+}
+
+func appendNonEmpty(topics []string, values ...string) []string {
+	for _, v := range values {
+		if v != "" {
+			topics = append(topics, v)
 		}
 	}
 	return topics
@@ -1379,12 +1386,7 @@ func handleNonTelemetryMessage(
 	_ string, // antennaID - unused but kept for API compatibility
 	source MessageSource,
 ) {
-	// Marshal the message to JSON for human-readable output
-	jsonData, err := protojson.MarshalOptions{
-		Multiline:       true,
-		Indent:          "  ",
-		EmitUnpopulated: true,
-	}.Marshal(msg)
+	jsonData, err := messageJSON(msg)
 	if err != nil {
 		log.Printf("ERROR: Failed to marshal %s message to JSON: %v", msgType, err)
 		return

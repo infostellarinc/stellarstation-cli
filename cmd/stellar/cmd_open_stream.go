@@ -63,6 +63,7 @@ type flagSet struct {
 	enableAutoClose        bool
 	idleTimeout            time.Duration
 	overrideCommandingLock bool
+	receiveAllCommandAcks  bool
 	acceptedFraming        string
 
 	// Populated at runtime from inherited root flags (not bound to local flags).
@@ -202,6 +203,8 @@ func registerOpenStreamFlags(cmd *cobra.Command, flags *flagSet) {
 		"Do not send ground-station config requests",
 	)
 	f.BoolVar(&flags.disableUplink, "disable-uplink", false, "Do not send commands to the satellite")
+	f.BoolVar(&flags.receiveAllCommandAcks, "receive-all-command-acks", false,
+		"Also receive the acknowledgements and delivery statuses of commands sent by other streams of the pass")
 
 	// Output flags
 	f.BoolVar(&flags.disableDiagnostics, "disable-diagnostics", false, "Disable diagnostics file generation")
@@ -598,36 +601,37 @@ func buildConfigWithCreds(
 	}
 
 	return Config{
-		SourceType:           srcType,
-		Bucket:               bucket,
-		Prefix:               prefix,
-		DestDir:              flags.destDir,
-		PassID:               effectivePassID,
-		S3PollInterval:       flags.s3PollInterval,
-		WindowSize:           flags.windowSize,
-		WriteInOrder:         flags.writeInOrder,
-		MQTTQoS:              byte(flags.mqttQoS),
-		Environment:          effectiveEnv,
-		ChannelIDs:           channelIDs,
-		AuthorizerCreds:      authCreds,
-		CredStore:            credStore,
-		EnableDownlink:       flags.downlinkEnabled(),
-		EnableMonitoring:     flags.monitoringEnabled(),
-		EnableConfigState:    flags.configStateEnabled(),
-		EnableEvent:          flags.eventEnabled(),
-		EnableConfigRequests: flags.configRequestsEnabled(),
-		EnableUplink:         flags.uplinkEnabled(),
-		EnableDiagnostics:    flags.diagnosticsEnabled(),
-		EnableStdoutOutput:   flags.enableStdoutOutput,
-		OutputFile:           flags.outputFile,
-		OutputFileMode:       outputFileMode,
-		EnableStats:          flags.enableStats,
-		EnableVerbose:        flags.enableVerbose,
-		EnableDebug:          flags.enableDebug,
-		EnableAutoClose:      flags.enableAutoClose,
-		AcceptedFraming:      acceptedFraming,
-		WaitFor:              waitFor,
-		WaitTimeout:          flags.waitTimeout,
+		SourceType:            srcType,
+		Bucket:                bucket,
+		Prefix:                prefix,
+		DestDir:               flags.destDir,
+		PassID:                effectivePassID,
+		S3PollInterval:        flags.s3PollInterval,
+		WindowSize:            flags.windowSize,
+		WriteInOrder:          flags.writeInOrder,
+		MQTTQoS:               byte(flags.mqttQoS),
+		Environment:           effectiveEnv,
+		ChannelIDs:            channelIDs,
+		AuthorizerCreds:       authCreds,
+		CredStore:             credStore,
+		EnableDownlink:        flags.downlinkEnabled(),
+		EnableMonitoring:      flags.monitoringEnabled(),
+		EnableConfigState:     flags.configStateEnabled(),
+		EnableEvent:           flags.eventEnabled(),
+		EnableConfigRequests:  flags.configRequestsEnabled(),
+		EnableUplink:          flags.uplinkEnabled(),
+		ReceiveAllCommandAcks: flags.receiveAllCommandAcks,
+		EnableDiagnostics:     flags.diagnosticsEnabled(),
+		EnableStdoutOutput:    flags.enableStdoutOutput,
+		OutputFile:            flags.outputFile,
+		OutputFileMode:        outputFileMode,
+		EnableStats:           flags.enableStats,
+		EnableVerbose:         flags.enableVerbose,
+		EnableDebug:           flags.enableDebug,
+		EnableAutoClose:       flags.enableAutoClose,
+		AcceptedFraming:       acceptedFraming,
+		WaitFor:               waitFor,
+		WaitTimeout:           flags.waitTimeout,
 	}
 }
 
@@ -672,7 +676,7 @@ func handleOneShotCommands(
 			"Ground-station config requests are disabled (--disable-config-requests). Remove that flag to send one.",
 		)
 	}
-	stats := newStatsTracker(cfg.EnableDiagnostics)
+	stats := newStreamStats(cfg)
 	err := runCommandSender(
 		ctx, cfg,
 		flags.sendSatCommand, flags.sendSatCommands, flags.sendGsConfig,
@@ -1186,6 +1190,14 @@ func printStreamSummary(cfg Config, stats *statsTracker) {
 			uiDataf(kindUplink, "%s", delivery)
 		}
 	}
+	if cfg.ReceiveAllCommandAcks {
+		observed := stats.observedSnapshots()
+		line := fmt.Sprintf("%d commands of other streams observed", len(observed))
+		if delivery := countDeliveries(observed).String(); delivery != "" {
+			line += ": " + delivery
+		}
+		uiDataf(kindUplink, "%s", line)
+	}
 	ackLine := fmt.Sprintf("%d sent, %d received", stats.acksSent, stats.acksReceived)
 	if stats.nacksReceived > 0 {
 		ackLine += fmt.Sprintf(", %d rejected", stats.nacksReceived)
@@ -1304,6 +1316,7 @@ func fetchAndApplyAuthorizerCredentials(
 		EnableEvent:            flags.eventEnabled(),
 		EnableUplink:           flags.uplinkEnabled(),
 		EnableConfigRequests:   flags.configRequestsEnabled(),
+		EnableCommandAcks:      flags.receiveAllCommandAcks,
 		OverrideCommandingLock: flags.overrideCommandingLock,
 	}
 
@@ -1708,7 +1721,7 @@ func runOpenStream(cmd *cobra.Command, flags *flagSet) error {
 
 	defer cancel()
 
-	stats := newStatsTracker(cfg.EnableDiagnostics)
+	stats := newStreamStats(cfg)
 	stats.SetEnableStats(cfg.EnableStats)
 	stats.SetPassID(effectivePassID)
 	stats.SetStreamID(getStreamID(cfg))
